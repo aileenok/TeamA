@@ -66,7 +66,7 @@ params.costTTCCritical = 2.0;               % [s]
 params.costDesiredTrackMargin = 1.0;        % [m]
 
 %% 9. Dynamic cost 설정
-% 물리 한계 utilization 70%부터 soft cost 증가
+% 물리 한계 utilization 40%부터 soft cost 증가 >> 원래 70%로 설정했었는데 70%까지 올라오는 애가 많이 없음... dynamic cost의 존재 이유를 재고해야할 수도..
 params.costDynamicSoftStart = 0.40;
 
 %% 10. Race advantage cost 설정
