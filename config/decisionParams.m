@@ -50,24 +50,33 @@ params.warningSBuffer = 30.0;      % [m]
 params.warningDBuffer = 3.0;       % [m]
 
 %% 7. 추가 hard constraint 설정
-params.hardOfftrackBuffer = 0.20;      % [m] 차량 body와 track boundary 사이 최소 여유
-params.hardDynamicTolerance = 1.05;    % [-]
 
-% Cost v1에서는 dynamic feasibility를 먼저 soft cost로 관찰한다.
-% true로 바꾸면 가속/마찰/조향 한계 초과 candidate를 hard invalid 처리한다.
-params.enableDynamicHardConstraint = false;
+% 차량 body와 track boundary 사이 최소 여유
+params.hardOfftrackBuffer = 0.20;    % [m]
+
+% Candidate trajectory는 수치 미분으로 dynamics를 추정하므로
+% 한계 대비 10%의 수치 여유를 허용한다.
+params.hardDynamicTolerance = 1.10;  % [-]
+
+% 가속도/마찰/조향 한계 초과 candidate를 hard invalid 처리한다.
+params.enableDynamicHardConstraint = true;
 
 %% 8. Soft safety cost 설정
-params.costTauSafety = 1.5;                 % [s]
+
+params.costTauSafety = 1.5;                  % [s]
 params.costMinLongitudinalWarning = 5.0;    % [m]
 params.costLateralWarningExtra = 0.8;       % [m]
-params.costTTCWarning = 5.0;                % [s]
-params.costTTCCritical = 2.0;               % [s]
-params.costDesiredTrackMargin = 1.0;        % [m]
+
+params.costTTCWarning = 5.0;                 % [s]
+params.costTTCCritical = 2.0;                % [s]
+
+params.costDesiredTrackMargin = 1.0;         % [m]
 
 %% 9. Dynamic cost 설정
-% 물리 한계 utilization 40%부터 soft cost 증가 >> 원래 70%로 설정했었는데 70%까지 올라오는 애가 많이 없음... dynamic cost의 존재 이유를 재고해야할 수도..
-params.costDynamicSoftStart = 0.40;
+
+% utilization 70%부터 soft penalty 증가 >> 원래 70%로 설정했었는데 70%까지 올라오는 애가 많이 없음... dynamic cost의 존재 이유를 재고해야할 수도..
+% utilization 110% 초과 시 hard invalid
+params.costDynamicSoftStart = 0.70;
 
 %% 10. Race advantage cost 설정
 params.costTimeTargetDistance = 150.0;      % [m]
