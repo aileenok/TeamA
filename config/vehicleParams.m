@@ -1,71 +1,81 @@
 function vehicle = vehicleParams(mode)
 % vehicleParams
-% 차량 파라미터를 정의하는 함수
+% SMYD_TeamA 차량 형상 및 주행 성능 파라미터
 %
 % 입력:
-%   mode : 차량 파라미터 모드
-%          "conservative"  - 보수적인 baseline용
-%          "race"          - 레이싱카 가정 baseline용
+%   mode = "conservative" 또는 "race"
 %
 % 출력:
-%   vehicle : 차량 파라미터 구조체
+%   vehicle 구조체
+%
+% 주요 convention:
+%   속도          [m/s]
+%   가속도        [m/s^2]
+%   길이          [m]
+%   각도          [rad]
+%   중력가속도    [m/s^2]
 
 arguments
     mode string = "race"
 end
 
-%% 공통 파라미터
-vehicle.g = 9.81;     % [m/s^2] 중력가속도
+%% 1. 공통 차량 형상 및 물리 상수
+
+vehicle.g = 9.81;          % 중력가속도 [m/s^2]
+
+vehicle.length = 5.50;     % 차량 전체 길이 [m]
+vehicle.width = 1.90;      % 차량 전체 폭 [m]
+vehicle.wheelbase = 2.80;  % 축거 [m]
+
+%% 2. 주행 모드별 성능 파라미터
 
 switch lower(mode)
 
     case "conservative"
-        % 보수적인 초기 검증용 파라미터
-        % 알고리즘이 정상 작동하는지 확인할 때 사용
 
         vehicle.name = "Conservative baseline vehicle";
 
-        vehicle.wheelbase = 1.60;          % [m]
-        vehicle.maxSteer = deg2rad(25);    % [rad]
+        vehicle.maxSteer = deg2rad(20);  % 최대 조향각 [rad]
 
-        vehicle.minSpeed = 0.0;            % [m/s]
-        vehicle.maxSpeed = 60.0;           % [m/s] 약 216 km/h
+        vehicle.minSpeed = 0.0;          % 최소 속도 [m/s]
+        vehicle.maxSpeed = 60.0;         % 최대 속도 [m/s]
 
-        vehicle.maxAccel = 4.0;            % [m/s^2]
-        vehicle.maxDecel = 8.0;            % [m/s^2]
+        vehicle.maxAccel = 4.0;          % 최대 가속도 [m/s^2]
+        vehicle.maxDecel = 8.0;          % 최대 감속도 크기 [m/s^2]
 
-        vehicle.mu = 1.20;                 % [-]
+        vehicle.mu = 1.20;                % 타이어-노면 마찰계수 [-]
 
     case "race"
-        % 레이싱카 수준을 가정한 파라미터
-        % 실제 특정 차량의 공식 스펙이 아니라,
-        % 프로젝트 시뮬레이션용 고성능 차량 가정값임
 
         vehicle.name = "Race car assumption";
 
-        % 차체 형상
-        % GT / formula 계열에 따라 달라질 수 있음.
-        % 현재는 고속 레이싱카 가정값으로 사용.
-        vehicle.wheelbase = 2.80;          % [m]
-        vehicle.maxSteer = deg2rad(20);    % [rad]
+        vehicle.maxSteer = deg2rad(20);  % 최대 조향각 [rad]
 
-        % 속도 제한
-        vehicle.minSpeed = 0.0;            % [m/s]
-        vehicle.maxSpeed = 83.3;           % [m/s] 약 300 km/h
+        vehicle.minSpeed = 0.0;          % 최소 속도 [m/s]
+        vehicle.maxSpeed = 83.3;         % 약 300 km/h
 
-        % 가속/감속 성능
-        vehicle.maxAccel = 8.0;            % [m/s^2]
-        vehicle.maxDecel = 14.0;           % [m/s^2]
+        vehicle.maxAccel = 8.0;          % 최대 가속도 [m/s^2]
+        vehicle.maxDecel = 14.0;         % 최대 감속도 크기 [m/s^2]
 
-        % 타이어-노면 마찰계수
-        % 값이 클수록 코너에서 더 빠른 속도 허용
-        vehicle.mu = 1.60;                 % [-]
+        vehicle.mu = 1.60;                % 레이싱 타이어 가정 [-]
 
     otherwise
-        error("지원하지 않는 vehicle mode입니다: %s", mode);
+
+        error( ...
+            "지원하지 않는 vehicle mode입니다: %s", ...
+            mode);
 end
 
-%% 단위 변환 참고값
+%% 3. 파생 파라미터
+
+% 단순 마찰 원 기반 최대 횡가속도
+vehicle.maxLateralAccel = vehicle.mu * vehicle.g;
+
+% 현재는 차량 무게중심이 wheelbase 중앙에 있다고 단순 가정
+vehicle.cgToFront = vehicle.wheelbase / 2;
+vehicle.cgToRear = vehicle.wheelbase / 2;
+
+% 표시 및 로그용 속도
 vehicle.maxSpeedKph = vehicle.maxSpeed * 3.6;
 
 end

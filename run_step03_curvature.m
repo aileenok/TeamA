@@ -1,7 +1,9 @@
 % run_step03_curvature.m
 % Monza 트랙의 raw 곡률과 smoothing 곡률을 계산하고 저장하는 스크립트
 
-clear; clc; close all;
+clear;
+clc;
+close all;
 
 project_startup;
 
@@ -13,82 +15,165 @@ trackFile = fullfile( ...
     "tracks", ...
     "Monza.csv");
 
+if ~isfile(trackFile)
+    error("Monza 트랙 CSV 파일을 찾을 수 없습니다: %s", trackFile);
+end
+
 %% 2. 트랙 로드 및 전처리
-track = loadTrack(trackFile, "TUM");
+% 곡률 계산 전의 공통 원본 구조체를 trackBase로 보관한다.
+trackBase = loadTrack(trackFile, "TUM");
 
-track = preprocessTrack(track);
-track = computeTrackNormals(track);
-track = computeTrackBoundaries(track);
+trackBase = preprocessTrack(trackBase);
+trackBase = computeTrackNormals(trackBase);
+trackBase = computeTrackBoundaries(trackBase);
 
-%% 3. 곡률 계산
-smoothWindow = 21;
+%% 3. Raw / smoothed curvature 계산
+% rawWindow = 1:
+% computeCurvature 내부의 추가 smoothing을 적용하지 않은 곡률
+%
+% smoothWindow = 25:
+% closed-track movmean smoothing을 적용한 주행용 곡률
 
-track = computeCurvature(track, smoothWindow);
-
-%% velocity planning용 곡률 저장
-% velocity profile 계산에서는 부호 없는 곡률 크기만 필요
-track.curvatureForVelocity = track.curvatureAbs;
-
-%% 4. Smoothed curvature 계산
-% smoothing window가 너무 작으면 spike가 많이 남고,
-% 너무 크면 코너가 과하게 완만해질 수 있음.
-% 현재 그래프 기준으로는 25 정도가 baseline 주행용으로 적절해 보임.
+rawWindow = 1;
 smoothWindow = 25;
 
-trackSmooth = computeCurvature(track, smoothWindow);
+trackRaw = computeCurvature(trackBase, rawWindow);
+trackSmooth = computeCurvature(trackBase, smoothWindow);
 
-%% 5. raw / smooth 곡률을 하나의 track 구조체에 정리해서 저장
-track.s = trackSmooth.s;
+%% 4. 최종 track 구조체 구성
+% 기본적으로 주행에는 smooth curvature를 사용하므로
+% trackSmooth를 최종 track의 기반으로 사용한다.
+track = trackSmooth;
 
-% raw 곡률: 검증 및 비교용
+% Raw 곡률: 검증 및 비교용
 track.curvatureRaw = trackRaw.curvature;
-track.curvatureRawAbs = abs(trackRaw.curvature);
+track.curvatureRawAbs = trackRaw.curvatureAbs;
 track.curvatureRawRadius = trackRaw.curvatureRadius;
 
-% smoothing 곡률: 주행 안정성 및 velocity profile 계산용
+% Smoothed 곡률: 주행 및 velocity planning용
 track.curvatureSmooth = trackSmooth.curvature;
-track.curvatureSmoothAbs = abs(trackSmooth.curvature);
+track.curvatureSmoothAbs = trackSmooth.curvatureAbs;
 track.curvatureSmoothRadius = trackSmooth.curvatureRadius;
 
 % 기존 코드 호환용 대표 곡률 필드
-% 이후 velocity profile에서는 이 값을 사용하면 됨
 track.curvature = track.curvatureSmooth;
 track.curvatureAbs = track.curvatureSmoothAbs;
 track.curvatureRadius = track.curvatureSmoothRadius;
-track.curvatureForVelocity = track.curvatureSmooth;
+
+% Velocity planning에는 방향 부호가 아니라 곡률 크기를 사용
+track.curvatureForVelocity = track.curvatureSmoothAbs;
 
 % 곡률 계산 정보 저장
 track.curvatureMethod = trackSmooth.curvatureMethod;
-track.curvatureRawSmoothingWindow = rawWindow;
-track.curvatureSmoothSmoothingWindow = smoothWindow;
+
+track.curvatureRawSmoothingWindow = ...
+    trackRaw.curvatureSmoothingWindow;
+
+track.curvatureSmoothSmoothingWindow = ...
+    trackSmooth.curvatureSmoothingWindow;
+
+% 기존 필드 호환성 유지
+track.curvatureSmoothingWindow = ...
+    trackSmooth.curvatureSmoothingWindow;
+
+%% 5. 저장 전 데이터 검증
+numPoints = track.numPoints;
+
+curvatureFields = {
+    "curvatureRaw", ...
+    "curvatureRawAbs", ...
+    "curvatureRawRadius", ...
+    "curvatureSmooth", ...
+    "curvatureSmoothAbs", ...
+    "curvatureSmoothRadius", ...
+    "curvatureForVelocity"
+    };
+
+for i = 1:numel(curvatureFields)
+    fieldName = curvatureFields{i};
+    values = track.(fieldName);
+
+    if numel(values) ~= numPoints
+        error( ...
+            "%s의 길이가 track.numPoints와 다릅니다.", ...
+            fieldName);
+    end
+
+    if any(~isfinite(values))
+        error( ...
+            "%s에 NaN 또는 Inf가 포함되어 있습니다.", ...
+            fieldName);
+    end
+end
+
+if any(track.curvatureForVelocity < 0)
+    error("curvatureForVelocity에 음수 값이 포함되어 있습니다.");
+end
 
 %% 6. 결과 시각화
 plotTrack(track);
 
-figure;
-plot(track.s, track.curvatureRaw, 'LineWidth', 1.2);
-grid on;
-xlabel('Track progress s [m]');
-ylabel('Raw curvature \kappa [1/m]');
-title("Raw Curvature Profile: " + track.name);
-yline(0, 'k--');
+figure("Name", "Raw Curvature");
+plot( ...
+    track.s, ...
+    track.curvatureRaw, ...
+    "LineWidth", ...
+    1.2);
 
-figure;
-plot(track.s, track.curvatureSmooth, 'LineWidth', 1.5);
 grid on;
-xlabel('Track progress s [m]');
-ylabel('Smoothed curvature \kappa [1/m]');
-title("Smoothed Curvature Profile: " + track.name);
-yline(0, 'k--');
+xlabel("Track progress s [m]");
+ylabel("Raw curvature \kappa [1/m]");
+title("Raw Curvature Profile: " + string(track.name));
+yline(0, "k--");
 
-%% 7. processed track 저장
-processedFolder = fullfile("data", "processed_tracks");
+figure("Name", "Smoothed Curvature");
+plot( ...
+    track.s, ...
+    track.curvatureSmooth, ...
+    "LineWidth", ...
+    1.5);
+
+grid on;
+xlabel("Track progress s [m]");
+ylabel("Smoothed curvature \kappa [1/m]");
+title("Smoothed Curvature Profile: " + string(track.name));
+yline(0, "k--");
+
+figure("Name", "Raw vs Smoothed Curvature");
+plot( ...
+    track.s, ...
+    track.curvatureRaw, ...
+    "LineWidth", ...
+    0.8);
+
+hold on;
+
+plot( ...
+    track.s, ...
+    track.curvatureSmooth, ...
+    "LineWidth", ...
+    1.5);
+
+grid on;
+xlabel("Track progress s [m]");
+ylabel("Curvature \kappa [1/m]");
+title("Raw vs Smoothed Curvature: " + string(track.name));
+legend("Raw", "Smoothed");
+yline(0, "k--");
+hold off;
+
+%% 7. Processed track 저장
+processedFolder = fullfile( ...
+    "data", ...
+    "processed_tracks");
 
 if ~isfolder(processedFolder)
     mkdir(processedFolder);
 end
 
-saveFile = fullfile(processedFolder, "Monza_processed.mat");
+saveFile = fullfile( ...
+    processedFolder, ...
+    "Monza_processed.mat");
 
 save(saveFile, "track");
 
@@ -100,11 +185,27 @@ fprintf("Number of points: %d\n", track.numPoints);
 fprintf("Track length: %.2f m\n", track.length);
 
 fprintf("\nRaw curvature:\n");
-fprintf("  Smoothing window: %d\n", rawWindow);
-fprintf("  Max abs curvature: %.5f [1/m]\n", max(track.curvatureRawAbs));
-fprintf("  Min radius: %.2f [m]\n", min(track.curvatureRawRadius));
+fprintf( ...
+    "  Smoothing window: %d\n", ...
+    track.curvatureRawSmoothingWindow);
+
+fprintf( ...
+    "  Max abs curvature: %.5f [1/m]\n", ...
+    max(track.curvatureRawAbs));
+
+fprintf( ...
+    "  Min radius: %.2f [m]\n", ...
+    min(track.curvatureRawRadius));
 
 fprintf("\nSmoothed curvature:\n");
-fprintf("  Smoothing window: %d\n", smoothWindow);
-fprintf("  Max abs curvature: %.5f [1/m]\n", max(track.curvatureSmoothAbs));
-fprintf("  Min radius: %.2f [m]\n", min(track.curvatureSmoothRadius));
+fprintf( ...
+    "  Smoothing window: %d\n", ...
+    track.curvatureSmoothSmoothingWindow);
+
+fprintf( ...
+    "  Max abs curvature: %.5f [1/m]\n", ...
+    max(track.curvatureSmoothAbs));
+
+fprintf( ...
+    "  Min radius: %.2f [m]\n", ...
+    min(track.curvatureSmoothRadius));
