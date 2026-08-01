@@ -78,4 +78,18 @@ vehicle.cgToRear = vehicle.wheelbase / 2;
 % 표시 및 로그용 속도
 vehicle.maxSpeedKph = vehicle.maxSpeed * 3.6;
 
+%% 4. Simulink Vehicle Body 3DOF용 초기 동역학 파라미터
+% 현재 값들은 첫 Simulink 배선 및 폐루프 검증용 초기값이다.
+% 실제 레이싱카 데이터 확보 후 조정할 수 있다.
+
+vehicle.mass = 1575.0;                    % [kg]
+vehicle.cgHeight = 0.35;                  % [m]
+vehicle.yawInertia = 4000.0;              % [kg*m^2]
+
+vehicle.cornerStiffnessFront = 19000.0;  % [N/rad]
+vehicle.cornerStiffnessRear = 19000.0;   % [N/rad]
+
+vehicle.frontalArea = 2.0;               % [m^2]
+vehicle.dragCoefficient = 0.30;          % [-]
+
 end

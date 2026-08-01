@@ -73,6 +73,29 @@ vRef = double(simulinkCmd.vRef(:));
 % Simulink 시뮬레이션 시간은 0초부터 시작하도록 맞춘다.
 timeRef = timeRef - timeRef(1);
 
+%% 3-1. Reference path curvature 계산
+% yawRef는 unwrap된 연속 각도여야 한다.
+% 경로상 누적 이동거리 sPath에 대한 yaw 변화율로 곡률을 구한다.
+
+dxPath = diff(xRef);
+dyPath = diff(yRef);
+
+dsPath = hypot(dxPath, dyPath);
+
+if any(dsPath <= 1e-6)
+    error( ...
+        "Reference 경로에 서로 지나치게 가까운 중복 점이 있습니다.");
+end
+
+sPath = [0; cumsum(dsPath)];
+
+curvatureRef = gradient(yawRef, sPath);
+curvatureRef = curvatureRef(:);
+
+if any(~isfinite(curvatureRef))
+    error("curvatureRef에 NaN 또는 Inf가 포함되어 있습니다.");
+end
+
 %% 4. 데이터 유효성 검사
 numRefPoints = numel(timeRef);
 
@@ -118,6 +141,12 @@ egoReferenceTS = timeseries( ...
     [xRef, yRef, yawRef, vRef], ...
     timeRef);
 egoReferenceTS.Name = 'egoReference';
+
+egoCurvatureRefTS = timeseries( ...
+    curvatureRef, ...
+    timeRef, ...
+    "Name", ...
+    "egoCurvatureRef");
 
 %% 6. Supervisory scalar 준비
 if isfield(simulinkCmd, "decisionValid")
@@ -165,7 +194,8 @@ save(outputFile, ...
     "egoTargetV", ...
     "egoReferenceSampleTime", ...
     "egoReferenceNumPoints", ...
-    "egoReferenceStopTime");
+    "egoReferenceStopTime", ...
+    "egoCurvatureRefTS");
 
 %% 8. Command Window 요약
 fprintf("\n=== Simulink Input Data Prepared ===\n");
@@ -179,6 +209,7 @@ fprintf("Stop time      : %.3f s\n", egoReferenceStopTime);
 fprintf("Saved file     : %s\n", outputFile);
 
 %% 9. 빠른 그래프 검증
+% figure 1(x, y, yaw)
 figure("Name", "Simulink Input Reference Check");
 tiledlayout(3, 1);
 
@@ -203,3 +234,11 @@ grid on;
 xlabel("Time [s]");
 ylabel("vRef [m/s]");
 title("Reference Speed");
+
+% figure 2(curvature)
+figure("Name", "Reference Curvature");
+plot(timeRef, curvatureRef, "LineWidth", 1.5);
+grid on;
+xlabel("Time [s]");
+ylabel("Curvature [rad/m]");
+title("Reference Path Curvature");
