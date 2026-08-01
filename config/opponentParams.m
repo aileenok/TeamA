@@ -38,8 +38,8 @@ params.maxInitialS = min(track.length - 200.0, 1800.0);
 params.initialS = params.minInitialS + ...
     (params.maxInitialS - params.minInitialS) * rand(params.numOpponents, 1);
 
-% 차량들이 너무 비슷한 위치에 몰리지 않도록 정렬
-params.initialS = zeros(params.numOpponents, 1);
+% 차량들이 너무 비슷한 위치에 몰리지 않도록 정렬(s 순서대로)
+params.initialS = sort(params.initialS);
 
 params.initialD = params.minD + ...
     (params.maxD - params.minD) * rand(params.numOpponents, 1);
