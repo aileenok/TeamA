@@ -1,0 +1,823 @@
+% run_step16_test_two_cycle_replanning.m
+% 최초의 실제 2-cycle closed-loop replanning 통합시험
+%
+% Cycle 1:
+%   plannerStep(t=0)
+%   -> 새 reference 생성
+%   -> Simulink 0~1 s 실행
+%   -> actual Ego state를 Frenet으로 복원
+%
+% Cycle 2:
+%   plannerStep(t=1, actual Ego/opponent state)
+%   -> 새 reference 생성
+%   -> Operating Point에서 Simulink 1~2 s 실행
+%   -> actual Ego state를 다시 복원
+%
+% 이 테스트가 확인하는 것:
+%   1. plannerStep이 두 cycle 모두 valid candidate를 선택하는가
+%   2. 두 번째 reference가 절대시간 1~4 s로 생성되는가
+%   3. SimulationInput에 주입한 새 reference를 실제 모델이 사용하는가
+%   4. Operating Point 경계에서 actual state가 크게 튀지 않는가
+%   5. Ego가 매 cycle 전진하고 상태가 다음 planner 입력으로 반영되는가
+
+clear;
+clc;
+close all;
+
+project_startup;
+prepare_simulink_session;
+
+%% 1. 설정
+modelName = "race_simulation";
+segmentDuration = 1.0;    % [s]
+numCycles = 2;
+randomSeed = 1601;
+
+rng(randomSeed, "twister");
+
+load_system(modelName);
+
+%% 2. 기존 정상 cost-decision 결과에서 초기 scenario 로드
+resultFile = fullfile( ...
+    "data", ...
+    "results", ...
+    "Monza_cost_decision_v2.mat");
+
+if ~isfile(resultFile)
+    error( ...
+        "초기 planner scenario 파일이 없습니다: %s", ...
+        resultFile);
+end
+
+initialData = load( ...
+    resultFile, ...
+    "track", ...
+    "ego", ...
+    "opponents", ...
+    "race", ...
+    "decision", ...
+    "vehicle", ...
+    "oppParams");
+
+requiredInitialFields = [ ...
+    "track", ...
+    "ego", ...
+    "opponents", ...
+    "race", ...
+    "decision", ...
+    "vehicle", ...
+    "oppParams" ...
+    ];
+
+for i = 1:numel(requiredInitialFields)
+    fieldName = requiredInitialFields(i);
+
+    if ~isfield(initialData, fieldName)
+        error( ...
+            "초기 결과 파일에 '%s'가 없습니다.", ...
+            fieldName);
+    end
+end
+
+track = initialData.track;
+ego = initialData.ego;
+opponents = initialData.opponents;
+race = initialData.race;
+decision = initialData.decision;
+vehicle = initialData.vehicle;
+oppParams = initialData.oppParams;
+
+% 초기 actual yaw branch를 기존 Simulink 입력과 맞춘다.
+inputFile = fullfile( ...
+    "data", ...
+    "simulink_inputs", ...
+    "Monza_ego_simulink_input_v2.mat");
+
+if isfile(inputFile)
+    initialReferenceData = load( ...
+        inputFile, ...
+        "egoYawRefTS");
+
+    if isfield(initialReferenceData, "egoYawRefTS")
+        ego.yaw = double( ...
+            initialReferenceData.egoYawRefTS.Data(1));
+    end
+end
+
+if ~isfield(ego, "yaw") || ~isfinite(ego.yaw)
+    ego.yaw = NaN;
+end
+
+%% 3. 결과 저장용 변수
+currentTime = 0.0;
+currentAction = "MAINTAIN_LINE";
+operatingPoint = [];
+
+plannerValid = false(numCycles,1);
+selectedAction = strings(numCycles,1);
+selectionReason = strings(numCycles,1);
+
+cycleStartTime = NaN(numCycles,1);
+cycleStopTime = NaN(numCycles,1);
+operatingPointTime = NaN(numCycles,1);
+
+startS = NaN(numCycles,1);
+startD = NaN(numCycles,1);
+startV = NaN(numCycles,1);
+
+finalS = NaN(numCycles,1);
+finalD = NaN(numCycles,1);
+finalV = NaN(numCycles,1);
+progressPerCycle = NaN(numCycles,1);
+
+referenceStartPositionMismatch = NaN(numCycles,1);
+referenceStartYawMismatch = NaN(numCycles,1);
+referenceApplicationError = NaN(numCycles,1);
+
+boundaryPositionJump = NaN(numCycles,1);
+boundaryYawJump = NaN(numCycles,1);
+boundarySpeedJump = NaN(numCycles,1);
+
+plannerResults = cell(numCycles,1);
+bestCandidates = cell(numCycles,1);
+simulinkCommands = cell(numCycles,1);
+referenceInputs = cell(numCycles,1);
+costTables = cell(numCycles,1);
+egoFeedbacks = cell(numCycles,1);
+opponentStates = cell(numCycles,1);
+
+trajectoryTime = zeros(0,1);
+trajectoryX = zeros(0,1);
+trajectoryY = zeros(0,1);
+trajectoryYaw = zeros(0,1);
+trajectoryV = zeros(0,1);
+
+fprintf("\n=== Two-Cycle Closed-Loop Replanning Test ===\n");
+fprintf("Segment duration : %.3f s\n", segmentDuration);
+fprintf("Number of cycles : %d\n", numCycles);
+
+%% 4. Replanning cycle
+for cycleIndex = 1:numCycles
+
+    cycleStartTime(cycleIndex) = currentTime;
+    cycleStopTime(cycleIndex) = currentTime + segmentDuration;
+
+    startS(cycleIndex) = ego.s;
+    startD(cycleIndex) = ego.d;
+    startV(cycleIndex) = ego.v;
+
+    fprintf("\n========================================\n");
+    fprintf("Cycle %d | %.3f -> %.3f s\n", ...
+        cycleIndex, ...
+        cycleStartTime(cycleIndex), ...
+        cycleStopTime(cycleIndex));
+    fprintf("========================================\n");
+
+    fprintf("Ego planner input:\n");
+    fprintf("  s = %.3f m\n", ego.s);
+    fprintf("  d = %.4f m\n", ego.d);
+    fprintf("  v = %.3f m/s\n", ego.v);
+    fprintf("  current action = %s\n", currentAction);
+
+    printOpponentGaps(opponents, ego, track);
+
+    %% 4-1. 새 tactical decision
+    [bestCandidate, simulinkCmd, plannerResult] = plannerStep( ...
+        track, ...
+        ego, ...
+        opponents, ...
+        vehicle, ...
+        decision, ...
+        currentAction);
+
+    plannerResults{cycleIndex} = plannerResult;
+    costTables{cycleIndex} = plannerResult.costTable;
+    plannerValid(cycleIndex) = plannerResult.valid;
+    selectionReason(cycleIndex) = plannerResult.reason;
+
+    if ~plannerResult.valid
+        fprintf("Planner invalid at cycle %d.\n", cycleIndex);
+        fprintf("Reason: %s\n", plannerResult.reason);
+        break;
+    end
+
+    bestCandidates{cycleIndex} = bestCandidate;
+    simulinkCommands{cycleIndex} = simulinkCmd;
+
+    selectedAction(cycleIndex) = string(bestCandidate.name);
+
+    fprintf("Planner output:\n");
+    fprintf("  action  = %s\n", selectedAction(cycleIndex));
+    fprintf("  targetD = %.3f m\n", simulinkCmd.targetD);
+    fprintf("  targetV = %.3f m/s\n", simulinkCmd.targetV);
+    fprintf("  reason  = %s\n", plannerResult.reason);
+
+    %% 4-2. 현재 절대시간에 맞춘 새 Simulink reference
+    yawAnchor = ego.yaw;
+
+    referenceInput = buildSimulinkReferenceInput( ...
+        simulinkCmd, ...
+        currentTime, ...
+        yawAnchor);
+
+    referenceInputs{cycleIndex} = referenceInput;
+
+    expectedReferenceStart = currentTime;
+    expectedReferenceStop = currentTime + decision.horizon;
+
+    if abs( ...
+            referenceInput.egoReferenceStartTime - ...
+            expectedReferenceStart) > 1e-12
+        error("Reference 시작 시간이 현재 cycle 시간과 다릅니다.");
+    end
+
+    if abs( ...
+            referenceInput.egoReferenceStopTime - ...
+            expectedReferenceStop) > 1e-10
+        error("Reference 종료 시간이 prediction horizon과 다릅니다.");
+    end
+
+    referenceStartPositionMismatch(cycleIndex) = hypot( ...
+        referenceInput.xRef(1) - ego.position(1), ...
+        referenceInput.yRef(1) - ego.position(2));
+
+    if isfinite(ego.yaw)
+        referenceStartYawMismatch(cycleIndex) = atan2( ...
+            sin(referenceInput.yawRef(1) - ego.yaw), ...
+            cos(referenceInput.yawRef(1) - ego.yaw));
+    end
+
+    fprintf("Reference:\n");
+    fprintf("  time = %.3f ~ %.3f s\n", ...
+        referenceInput.egoReferenceStartTime, ...
+        referenceInput.egoReferenceStopTime);
+    fprintf("  start position mismatch = %.6f m\n", ...
+        referenceStartPositionMismatch(cycleIndex));
+    fprintf("  start yaw mismatch      = %.6f deg\n", ...
+        rad2deg(referenceStartYawMismatch(cycleIndex)));
+
+    %% 4-3. SimulationInput 구성
+    simIn = Simulink.SimulationInput(modelName);
+
+    simIn = setModelParameter( ...
+        simIn, ...
+        "StartTime", ...
+        "0", ...
+        "StopTime", ...
+        num2str(cycleStopTime(cycleIndex), "%.15g"), ...
+        "SaveFinalState", ...
+        "on", ...
+        "SaveOperatingPoint", ...
+        "on", ...
+        "FinalStateName", ...
+        "xFinal");
+
+    simIn = applySimulinkReferenceInput( ...
+        simIn, ...
+        referenceInput);
+
+    if cycleIndex > 1
+        simIn = setInitialState(simIn, operatingPoint);
+    end
+
+    %% 4-4. 현재 cycle 실행
+    simOut = sim(simIn);
+
+    availableOutputs = string(who(simOut));
+
+    if ~ismember("xFinal", availableOutputs)
+        error("Cycle %d 결과에 xFinal이 없습니다.", cycleIndex);
+    end
+
+    operatingPoint = get(simOut, "xFinal");
+    operatingPointTime(cycleIndex) = operatingPoint.snapshotTime;
+
+    if abs( ...
+            operatingPointTime(cycleIndex) - ...
+            cycleStopTime(cycleIndex)) > 1e-8
+        error( ...
+            "Operating Point 시간이 cycle 종료시간과 다릅니다. " + ...
+            "Expected %.9f, actual %.9f", ...
+            cycleStopTime(cycleIndex), ...
+            operatingPointTime(cycleIndex));
+    end
+
+    %% 4-5. 주입한 reference가 실제 모델에서 사용됐는지 검사
+    referenceApplicationError(cycleIndex) = ...
+        computeReferenceApplicationError( ...
+            simOut, ...
+            referenceInput, ...
+            cycleStartTime(cycleIndex), ...
+            cycleStopTime(cycleIndex));
+
+    %% 4-6. 실제 Ego 상태 추출 및 Frenet 복원
+    previousFeedback = [];
+
+    if cycleIndex > 1
+        previousFeedback = egoFeedbacks{cycleIndex - 1};
+    end
+
+    feedback = extractEgoFeedbackFromSimulation( ...
+        simOut, ...
+        track);
+
+    egoFeedbacks{cycleIndex} = feedback;
+
+    if abs(feedback.time - cycleStopTime(cycleIndex)) > 1e-6
+        warning( ...
+            "최종 Ego 로그 시간이 cycle 종료시간과 다릅니다: %.9f s", ...
+            feedback.time);
+    end
+
+    %% 4-7. Operating Point 경계 actual-state continuity
+    if cycleIndex > 1
+        resumedStart = extractEgoStateAtOrAfterTime( ...
+            simOut, ...
+            cycleStartTime(cycleIndex));
+
+        boundaryPositionJump(cycleIndex) = hypot( ...
+            resumedStart.x - previousFeedback.x, ...
+            resumedStart.y - previousFeedback.y);
+
+        boundaryYawJump(cycleIndex) = atan2( ...
+            sin(resumedStart.yaw - previousFeedback.yaw), ...
+            cos(resumedStart.yaw - previousFeedback.yaw));
+
+        boundarySpeedJump(cycleIndex) = ...
+            resumedStart.v - previousFeedback.v;
+    end
+
+    %% 4-8. 다음 planner cycle용 Ego 상태 갱신
+    [ego, progressPerCycle(cycleIndex)] = ...
+        updateEgoFromSimulinkFeedback( ...
+            ego, ...
+            feedback, ...
+            track);
+
+    finalS(cycleIndex) = ego.s;
+    finalD(cycleIndex) = ego.d;
+    finalV(cycleIndex) = ego.v;
+
+    fprintf("Simulink actual output:\n");
+    fprintf("  x = %.3f m\n", feedback.x);
+    fprintf("  y = %.3f m\n", feedback.y);
+    fprintf("  yaw = %.6f rad\n", feedback.yaw);
+    fprintf("  s = %.3f m\n", feedback.s);
+    fprintf("  d = %.4f m\n", feedback.d);
+    fprintf("  v = %.3f m/s\n", feedback.v);
+    fprintf("  cycle progress = %.3f m\n", ...
+        progressPerCycle(cycleIndex));
+    fprintf("  reference application error = %.3e\n", ...
+        referenceApplicationError(cycleIndex));
+
+    if cycleIndex > 1
+        fprintf("Boundary continuity:\n");
+        fprintf("  position jump = %.6e m\n", ...
+            boundaryPositionJump(cycleIndex));
+        fprintf("  yaw jump      = %.6e rad\n", ...
+            boundaryYawJump(cycleIndex));
+        fprintf("  speed jump    = %.6e m/s\n", ...
+            boundarySpeedJump(cycleIndex));
+    end
+
+    %% 4-9. 현재 segment actual trajectory 누적
+    [segmentTime, segmentX, segmentY, segmentYaw, segmentV] = ...
+        extractCurrentSegmentTrajectory( ...
+            simOut, ...
+            cycleStartTime(cycleIndex), ...
+            cycleStopTime(cycleIndex));
+
+    if cycleIndex > 1 && ~isempty(trajectoryTime) && ...
+            ~isempty(segmentTime) && ...
+            abs(segmentTime(1) - trajectoryTime(end)) < 1e-9
+
+        segmentTime(1) = [];
+        segmentX(1) = [];
+        segmentY(1) = [];
+        segmentYaw(1) = [];
+        segmentV(1) = [];
+    end
+
+    trajectoryTime = [trajectoryTime; segmentTime]; %#ok<AGROW>
+    trajectoryX = [trajectoryX; segmentX]; %#ok<AGROW>
+    trajectoryY = [trajectoryY; segmentY]; %#ok<AGROW>
+    trajectoryYaw = [trajectoryYaw; segmentYaw]; %#ok<AGROW>
+    trajectoryV = [trajectoryV; segmentV]; %#ok<AGROW>
+
+    %% 4-10. Opponent를 같은 시간만큼 전진
+    opponents = advanceOpponentFleet( ...
+        opponents, ...
+        track, ...
+        segmentDuration, ...
+        race.dt, ...
+        oppParams, ...
+        currentTime, ...
+        race.targetLaps);
+
+    opponentStates{cycleIndex} = opponents;
+
+    %% 4-11. 다음 cycle 상태
+    currentAction = plannerResult.nextAction;
+    currentTime = cycleStopTime(cycleIndex);
+end
+
+%% 5. 검증
+completedCycles = find(plannerValid, 1, "last");
+
+if isempty(completedCycles)
+    completedCycles = 0;
+end
+
+plannerPass = all(plannerValid);
+operatingPointPass = all( ...
+    abs(operatingPointTime - cycleStopTime) < 1e-8);
+
+referenceTimePass = true;
+
+for i = 1:completedCycles
+    referenceTimePass = referenceTimePass && ...
+        abs( ...
+            referenceInputs{i}.egoReferenceStartTime - ...
+            cycleStartTime(i)) < 1e-12;
+end
+
+referenceApplicationTolerance = 1e-6;
+referenceApplicationPass = completedCycles == numCycles && ...
+    all(referenceApplicationError < referenceApplicationTolerance);
+
+progressPass = completedCycles == numCycles && ...
+    all(progressPerCycle > 1.0);
+
+referenceStartPositionTolerance = 0.25;  % [m]
+referenceStartPositionPass = completedCycles == numCycles && ...
+    all( ...
+        referenceStartPositionMismatch < ...
+        referenceStartPositionTolerance);
+
+boundaryPositionTolerance = 0.02;       % [m]
+boundaryYawTolerance = deg2rad(0.02);   % [rad]
+boundarySpeedTolerance = 0.01;          % [m/s]
+
+if numCycles > 1 && completedCycles == numCycles
+    boundaryPass = ...
+        all( ...
+            boundaryPositionJump(2:end) < ...
+            boundaryPositionTolerance) && ...
+        all( ...
+            abs(boundaryYawJump(2:end)) < ...
+            boundaryYawTolerance) && ...
+        all( ...
+            abs(boundarySpeedJump(2:end)) < ...
+            boundarySpeedTolerance);
+else
+    boundaryPass = false;
+end
+
+finiteStatePass = completedCycles == numCycles && ...
+    all(isfinite([ ...
+        finalS; ...
+        finalD; ...
+        finalV ...
+        ]));
+
+overallPass = ...
+    plannerPass && ...
+    operatingPointPass && ...
+    referenceTimePass && ...
+    referenceApplicationPass && ...
+    progressPass && ...
+    referenceStartPositionPass && ...
+    boundaryPass && ...
+    finiteStatePass;
+
+fprintf("\n========================================\n");
+fprintf("Two-Cycle Replanning Validation\n");
+fprintf("========================================\n");
+fprintf("Planner valid both cycles       : %d\n", plannerPass);
+fprintf("Operating Point times correct   : %d\n", operatingPointPass);
+fprintf("Reference absolute times correct: %d\n", referenceTimePass);
+fprintf("New reference used by model     : %d\n", referenceApplicationPass);
+fprintf("Positive progress each cycle    : %d\n", progressPass);
+fprintf("Reference starts near actual Ego: %d\n", ...
+    referenceStartPositionPass);
+fprintf("Segment boundary continuity     : %d\n", boundaryPass);
+fprintf("All final states finite         : %d\n", finiteStatePass);
+fprintf("Overall pass                    : %d\n", overallPass);
+
+fprintf("\nAction sequence:\n");
+for i = 1:completedCycles
+    fprintf("  Cycle %d: %s\n", i, selectedAction(i));
+end
+
+if completedCycles == numCycles
+    fprintf("\nFinal Ego state after %.1f s:\n", currentTime);
+    fprintf("  s = %.3f m\n", ego.s);
+    fprintf("  d = %.4f m\n", ego.d);
+    fprintf("  v = %.3f m/s\n", ego.v);
+end
+
+%% 6. 결과 table
+cycle = (1:numCycles)';
+
+decisionSummary = table( ...
+    cycle, ...
+    cycleStartTime, ...
+    cycleStopTime, ...
+    plannerValid, ...
+    selectedAction, ...
+    selectionReason, ...
+    startS, ...
+    startD, ...
+    startV, ...
+    finalS, ...
+    finalD, ...
+    finalV, ...
+    progressPerCycle, ...
+    referenceStartPositionMismatch, ...
+    referenceStartYawMismatch, ...
+    referenceApplicationError, ...
+    boundaryPositionJump, ...
+    boundaryYawJump, ...
+    boundarySpeedJump);
+
+disp(decisionSummary);
+
+%% 7. 시각화
+if ~isempty(trajectoryTime)
+    figure("Name", "Two-Cycle Replanning Ego Path");
+
+    plot(track.x, track.y, "--", "LineWidth", 1.0);
+    hold on;
+
+    plot(trajectoryX, trajectoryY, "LineWidth", 1.8);
+
+    for i = 1:completedCycles
+        scatter( ...
+            egoFeedbacks{i}.x, ...
+            egoFeedbacks{i}.y, ...
+            45, ...
+            "filled");
+    end
+
+    grid on;
+    axis equal;
+    xlabel("Global X [m]");
+    ylabel("Global Y [m]");
+    title("Actual Ego Path with Replanning Boundaries");
+    legend("Track centerline", "Actual Ego", "Cycle boundaries", ...
+        "Location", "best");
+
+    hold off;
+
+    figure("Name", "Two-Cycle Replanning State");
+
+    tiledlayout(2,1);
+
+    nexttile;
+    plot(trajectoryTime, trajectoryV, "LineWidth", 1.5);
+    grid on;
+    xlabel("Time [s]");
+    ylabel("Actual speed [m/s]");
+    title("Actual Ego Speed");
+
+    nexttile;
+    stairs( ...
+        cycleStartTime(1:completedCycles), ...
+        double(referenceActionCode( ...
+            referenceInputs(1:completedCycles))), ...
+        "LineWidth", ...
+        1.5);
+    grid on;
+    xlabel("Cycle start time [s]");
+    ylabel("Action code");
+    title("Replanning Action Timeline");
+end
+
+%% 8. 결과 저장
+resultFolder = fullfile("data", "results");
+
+if ~isfolder(resultFolder)
+    mkdir(resultFolder);
+end
+
+validationSummary = table( ...
+    plannerPass, ...
+    operatingPointPass, ...
+    referenceTimePass, ...
+    referenceApplicationPass, ...
+    progressPass, ...
+    referenceStartPositionPass, ...
+    boundaryPass, ...
+    finiteStatePass, ...
+    overallPass);
+
+resultFile = fullfile( ...
+    resultFolder, ...
+    "Monza_two_cycle_replanning_test_v1.mat");
+
+save( ...
+    resultFile, ...
+    "validationSummary", ...
+    "decisionSummary", ...
+    "plannerResults", ...
+    "bestCandidates", ...
+    "simulinkCommands", ...
+    "referenceInputs", ...
+    "costTables", ...
+    "egoFeedbacks", ...
+    "opponentStates", ...
+    "ego", ...
+    "opponents", ...
+    "operatingPoint", ...
+    "trajectoryTime", ...
+    "trajectoryX", ...
+    "trajectoryY", ...
+    "trajectoryYaw", ...
+    "trajectoryV", ...
+    "randomSeed");
+
+fprintf("\nSaved integration test result:\n%s\n", resultFile);
+
+if ~overallPass
+    warning( ...
+        "2-cycle replanning 통합시험에서 하나 이상의 gate가 실패했습니다.");
+end
+
+
+%% Local functions
+function printOpponentGaps(opponents, ego, track)
+
+    fprintf("Opponent states:\n");
+
+    for i = 1:numel(opponents)
+        gap = mod(opponents(i).s - ego.s, track.length);
+
+        fprintf( ...
+            "  %s | gap = %.2f m | d = %.2f m | v = %.2f m/s\n", ...
+            opponents(i).name, ...
+            gap, ...
+            opponents(i).d, ...
+            opponents(i).v);
+    end
+end
+
+
+function opponents = advanceOpponentFleet( ...
+    opponents, track, duration, nominalDt, params, ...
+    startTime, targetLaps)
+% 기존 updateOpponentFleet을 작은 substep으로 반복 호출한다.
+
+    numSteps = max(1, round(duration / nominalDt));
+    dt = duration / numSteps;
+
+    for stepIndex = 1:numSteps
+        stepTime = startTime + stepIndex * dt;
+
+        opponents = updateOpponentFleet( ...
+            opponents, ...
+            track, ...
+            dt, ...
+            params, ...
+            stepTime, ...
+            targetLaps);
+    end
+end
+
+
+function errorValue = computeReferenceApplicationError( ...
+    simOut, referenceInput, segmentStart, segmentStop)
+% 현재 segment의 logged reference와 새로 주입한 reference를 비교한다.
+
+    requiredLogs = ["xRefLog", "yRefLog", "vRefLog"];
+    availableLogs = string(who(simOut));
+    missingLogs = setdiff(requiredLogs, availableLogs);
+
+    if ~isempty(missingLogs)
+        error( ...
+            "Reference 적용 검증에 필요한 로그가 없습니다: %s", ...
+            strjoin(missingLogs, ", "));
+    end
+
+    xTS = get(simOut, "xRefLog");
+    yTS = get(simOut, "yRefLog");
+    vTS = get(simOut, "vRefLog");
+
+    xError = compareLoggedReference( ...
+        xTS, ...
+        referenceInput.timeRef, ...
+        referenceInput.xRef, ...
+        segmentStart, ...
+        segmentStop);
+
+    yError = compareLoggedReference( ...
+        yTS, ...
+        referenceInput.timeRef, ...
+        referenceInput.yRef, ...
+        segmentStart, ...
+        segmentStop);
+
+    vError = compareLoggedReference( ...
+        vTS, ...
+        referenceInput.timeRef, ...
+        referenceInput.vRef, ...
+        segmentStart, ...
+        segmentStop);
+
+    errorValue = max([xError, yError, vError]);
+end
+
+
+function errorValue = compareLoggedReference( ...
+    loggedTS, expectedTime, expectedData, segmentStart, segmentStop)
+
+    loggedTime = double(loggedTS.Time(:));
+    loggedData = double(loggedTS.Data(:));
+
+    tolerance = 1e-9;
+    useSample = ...
+        loggedTime >= segmentStart - tolerance & ...
+        loggedTime <= segmentStop + tolerance;
+
+    loggedTime = loggedTime(useSample);
+    loggedData = loggedData(useSample);
+
+    if isempty(loggedTime)
+        error( ...
+            "현재 segment %.3f~%.3f s의 reference 로그가 없습니다.", ...
+            segmentStart, ...
+            segmentStop);
+    end
+
+    expectedAtLoggedTime = interp1( ...
+        double(expectedTime(:)), ...
+        double(expectedData(:)), ...
+        loggedTime, ...
+        "linear");
+
+    if any(~isfinite(expectedAtLoggedTime))
+        error("예상 reference 보간 결과에 NaN 또는 Inf가 있습니다.");
+    end
+
+    errorValue = max(abs(loggedData - expectedAtLoggedTime));
+end
+
+
+function state = extractEgoStateAtOrAfterTime(simOut, targetTime)
+% targetTime 이상의 첫 sample을 경계 시작 상태로 사용한다.
+
+    xTS = get(simOut, "xEgoLog");
+    yTS = get(simOut, "yEgoLog");
+    yawTS = get(simOut, "yawEgoRadLog");
+    vTS = get(simOut, "vEgoLog");
+
+    time = double(xTS.Time(:));
+    index = find(time >= targetTime - 1e-9, 1, "first");
+
+    if isempty(index)
+        [~, index] = min(abs(time - targetTime));
+    end
+
+    state.time = time(index);
+    state.x = double(xTS.Data(index));
+    state.y = double(yTS.Data(index));
+    state.yaw = double(yawTS.Data(index));
+    state.v = double(vTS.Data(index));
+end
+
+
+function [time, x, y, yaw, v] = extractCurrentSegmentTrajectory( ...
+    simOut, segmentStart, segmentStop)
+
+    xTS = get(simOut, "xEgoLog");
+    yTS = get(simOut, "yEgoLog");
+    yawTS = get(simOut, "yawEgoRadLog");
+    vTS = get(simOut, "vEgoLog");
+
+    allTime = double(xTS.Time(:));
+    useSample = ...
+        allTime >= segmentStart - 1e-9 & ...
+        allTime <= segmentStop + 1e-9;
+
+    time = allTime(useSample);
+    x = double(xTS.Data(useSample));
+    y = double(yTS.Data(useSample));
+    yaw = double(yawTS.Data(useSample));
+    v = double(vTS.Data(useSample));
+
+    x = x(:);
+    y = y(:);
+    yaw = yaw(:);
+    v = v(:);
+end
+
+
+function actionCodes = referenceActionCode(referenceInputs)
+
+    numInputs = numel(referenceInputs);
+    actionCodes = NaN(numInputs,1);
+
+    for i = 1:numInputs
+        actionCodes(i) = double( ...
+            referenceInputs{i}.egoActionCode);
+    end
+end

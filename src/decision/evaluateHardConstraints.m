@@ -78,7 +78,7 @@ if hard.structuralViolation
 end
 
 %% 4. Dynamic metrics 계산
-dynamic = computeCandidateDynamicMetrics(candidate, vehicle);
+dynamic = computeCandidateDynamicMetrics(candidate, vehicle, track);
 
 %% 5. 차량 크기 기반 hard collision
 for i = 1:numel(opponents)

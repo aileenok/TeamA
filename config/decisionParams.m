@@ -61,6 +61,10 @@ params.hardDynamicTolerance = 1.10;  % [-]
 % 가속도/마찰/조향 한계 초과 candidate를 hard invalid 처리한다.
 params.enableDynamicHardConstraint = true;
 
+% 실제 Simulink longitudinal controller가 안정적으로 추종할 수 있는
+% planning 단계의 보수적 감속도
+params.planningDecel = 3.5;  % [m/s^2]
+
 %% 8. Soft safety cost 설정
 
 params.costTauSafety = 1.5;                  % [s]

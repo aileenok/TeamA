@@ -1,4 +1,4 @@
-function candidate = createReturnToLineTrajectory(track, ego, leadInfo, decision)
+function candidate = createReturnToLineTrajectory(track, ego, leadInfo, decision, vehicle)
 % createReturnToLineTrajectory
 % RETURN_TO_LINE 후보 생성
 %
@@ -16,6 +16,7 @@ arguments
     ego struct
     leadInfo struct
     decision struct
+    vehicle struct
 end
 
 targetD = decision.returnD;
@@ -30,7 +31,8 @@ candidate = createCandidateTrajectory( ...
     "RETURN_TO_LINE", ...
     targetD, ...
     targetV, ...
-    decision);
+    decision, ...
+    vehicle);
 
 candidate.speedMode = speedMode;
 

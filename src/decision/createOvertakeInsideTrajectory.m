@@ -1,4 +1,4 @@
-function candidate = createOvertakeInsideTrajectory(track, ego, leadInfo, sideInfo, decision)
+function candidate = createOvertakeInsideTrajectory(track, ego, leadInfo, sideInfo, decision, vehicle)
 % createOvertakeInsideTrajectory
 % OVERTAKE_INSIDE 후보 생성
 %
@@ -11,6 +11,7 @@ arguments
     leadInfo struct
     sideInfo struct
     decision struct
+    vehicle struct
 end
 
 targetD = sideInfo.insideTargetD;
@@ -30,7 +31,8 @@ candidate = createCandidateTrajectory( ...
     "OVERTAKE_INSIDE", ...
     targetD, ...
     targetV, ...
-    decision);
+    decision, ...
+    vehicle);
 
 candidate.cornerDirection = sideInfo.cornerDirection;
 candidate.kappaLookahead = sideInfo.kappaLookahead;

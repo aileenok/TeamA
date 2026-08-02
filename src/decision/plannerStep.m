@@ -34,7 +34,7 @@ arguments
     opponents (:,1) struct
     vehicle struct
     decision struct
-    currentAction (1,1) string = "MAINTAIN_LINE"
+    currentAction string = "MAINTAIN_LINE"
 end
 
 %% 1. 입력 상태 검사
@@ -71,7 +71,8 @@ end
     track, ...
     ego, ...
     opponents, ...
-    decision);
+    decision, ...
+    vehicle);
 
 %% 3. Hard constraint 및 cost 평가
 [costTable, costResults] = evaluateAllCandidateCosts( ...

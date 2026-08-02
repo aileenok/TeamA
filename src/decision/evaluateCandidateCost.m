@@ -209,6 +209,17 @@ end
 
 function safety = computeSoftSafetyCosts( ...
     candidate, opponents, track, vehicle, decision)
+% computeSoftSafetyCosts
+%
+% Collision / clearance:
+%   각 trajectory sample의 현재 상대 위치를 기준으로 평가한다.
+%
+% TTC:
+%   현재 lateral gap만 보는 것이 아니라,
+%   종방향 차체 접촉이 예상되는 미래 시점의 candidate.d를 확인한다.
+%
+% 따라서 추월 후보가 종방향 conflict 이전에 충분히 옆으로 빠진다면
+% TTC penalty가 감소하거나 제거된다.
 
 opponents = opponents(:);
 
@@ -216,106 +227,257 @@ safety.collisionCost = 0.0;
 safety.clearanceCost = 0.0;
 safety.ttcCost = 0.0;
 
-minTTC = inf;
+% 디버깅용 정보
+safety.minRelevantTTC = inf;
+safety.ttcConflictTime = NaN;
+safety.ttcLateralRiskScale = 0.0;
+safety.ttcOpponentIndex = NaN;
+
+candidateTime = double(candidate.time(:));
+candidateD = double(candidate.d(:));
 
 for i = 1:numel(opponents)
 
     oppLength = getOpponentDimension( ...
-        opponents(i), "length", vehicle.length);
+        opponents(i), ...
+        "length", ...
+        vehicle.length);
 
     oppWidth = getOpponentDimension( ...
-        opponents(i), "width", vehicle.width);
+        opponents(i), ...
+        "width", ...
+        vehicle.width);
 
-    hardLong = 0.5 * (vehicle.length + oppLength) ...
-        + max(decision.collisionSBuffer - vehicle.length, 0.0);
+    hardLong = ...
+        0.5 * (vehicle.length + oppLength) ...
+        + max( ...
+            decision.collisionSBuffer - vehicle.length, ...
+            0.0);
 
-    hardLat = 0.5 * (vehicle.width + oppWidth) ...
-        + max(decision.collisionDBuffer - vehicle.width, 0.0);
+    hardLat = ...
+        0.5 * (vehicle.width + oppWidth) ...
+        + max( ...
+            decision.collisionDBuffer - vehicle.width, ...
+            0.0);
 
-    for k = 1:numel(candidate.time)
+    for k = 1:numel(candidateTime)
 
-        tCurrent = candidate.time(k);
+        tCurrent = candidateTime(k);
 
+        %% Opponent prediction
+        % 현재 opponent model은 longitudinal constant-speed,
+        % lateral constant-offset model이다.
         oppS = mod( ...
-            opponents(i).s + opponents(i).v * tCurrent, ...
+            opponents(i).s ...
+            + opponents(i).v * tCurrent, ...
             track.length);
 
         oppD = opponents(i).d;
 
+        %% Relative Frenet state
         deltaS = wrappedSignedDeltaS( ...
-            candidate.s(k), oppS, track.length);
+            candidate.s(k), ...
+            oppS, ...
+            track.length);
 
-        deltaD = candidate.d(k) - oppD;
+        deltaD = candidateD(k) - oppD;
 
         absDS = abs(deltaS);
         absDD = abs(deltaD);
 
         closingSpeed = max( ...
-            candidate.v(k) - opponents(i).v, 0.0);
+            candidate.v(k) - opponents(i).v, ...
+            0.0);
 
-        warningLong = hardLong ...
+        warningLong = ...
+            hardLong ...
             + decision.costMinLongitudinalWarning ...
             + closingSpeed * decision.costTauSafety;
 
-        warningLat = hardLat ...
+        warningLat = ...
+            hardLat ...
             + decision.costLateralWarningExtra;
 
         %% Collision risk cost
         normalizedDistance = sqrt( ...
             (absDS / max(warningLong, eps))^2 ...
-          + (absDD / max(warningLat, eps))^2);
+            + (absDD / max(warningLat, eps))^2);
 
         currentCollisionCost = ...
             max(0.0, 1.0 - normalizedDistance)^2;
 
         safety.collisionCost = max( ...
-            safety.collisionCost, currentCollisionCost);
+            safety.collisionCost, ...
+            currentCollisionCost);
 
         %% Clearance cost
-        longitudinalClearance = max(absDS - hardLong, 0.0);
-        lateralClearance = max(absDD - hardLat, 0.0);
+        longitudinalClearance = ...
+            max(absDS - hardLong, 0.0);
 
-        desiredLongClearance = max(warningLong - hardLong, 1.0e-6);
-        desiredLatClearance = max(warningLat - hardLat, 1.0e-6);
+        lateralClearance = ...
+            max(absDD - hardLat, 0.0);
+
+        desiredLongClearance = ...
+            max(warningLong - hardLong, 1.0e-6);
+
+        desiredLatClearance = ...
+            max(warningLat - hardLat, 1.0e-6);
 
         normalizedClearance = sqrt( ...
-            (longitudinalClearance / desiredLongClearance)^2 ...
-          + (lateralClearance / desiredLatClearance)^2);
+            (longitudinalClearance ...
+            / desiredLongClearance)^2 ...
+            + ...
+            (lateralClearance ...
+            / desiredLatClearance)^2);
 
-        currentClearanceCost = max(0.0, 1.0 - normalizedClearance);
+        currentClearanceCost = ...
+            max(0.0, 1.0 - normalizedClearance);
 
         safety.clearanceCost = max( ...
-            safety.clearanceCost, currentClearanceCost);
+            safety.clearanceCost, ...
+            currentClearanceCost);
 
-        %% TTC
+        %% Future-lateral-aware TTC
         forwardGap = mod( ...
-            oppS - candidate.s(k), track.length);
+            oppS - candidate.s(k), ...
+            track.length);
 
-        opponentIsAhead = forwardGap < track.length / 2;
-        lateralRelevant = absDD < warningLat;
+        opponentIsAhead = ...
+            forwardGap < track.length / 2;
 
-        if opponentIsAhead && lateralRelevant && closingSpeed > 1.0e-6
-            ttc = forwardGap / closingSpeed;
-            minTTC = min(minTTC, ttc);
+        if ~opponentIsAhead || closingSpeed <= 1.0e-6
+            continue;
+        end
+
+        % 중심 간 거리가 아니라 차체 종방향 접촉까지 남은 거리
+        longitudinalClearanceToContact = ...
+            max(forwardGap - hardLong, 0.0);
+
+        ttcToLongitudinalContact = ...
+            longitudinalClearanceToContact ...
+            / closingSpeed;
+
+        % TTC warning 범위 밖이면 safety TTC cost에 기여하지 않는다.
+        if ttcToLongitudinalContact ...
+                >= decision.costTTCWarning
+            continue;
+        end
+
+        % 현재 sample 시각으로부터 예상되는 종방향 conflict 절대 시각
+        conflictTime = ...
+            tCurrent ...
+            + ttcToLongitudinalContact;
+
+        % Conflict가 candidate horizon 이후라면,
+        % candidate terminal lateral offset을 유지한다고 가정한다.
+        conflictQueryTime = min( ...
+            max(conflictTime, candidateTime(1)), ...
+            candidateTime(end));
+
+        candidateDAtConflict = interp1( ...
+            candidateTime, ...
+            candidateD, ...
+            conflictQueryTime, ...
+            "linear");
+
+        opponentDAtConflict = oppD;
+
+        absDAtConflict = abs( ...
+            candidateDAtConflict ...
+            - opponentDAtConflict);
+
+        % 미래 conflict 시점의 lateral risk:
+        %
+        % absD <= hardLat
+        %   차체 lateral overlap 예상 → TTC risk 100%
+        %
+        % hardLat < absD < warningLat
+        %   경고 영역 → TTC cost 선형 감쇠
+        %
+        % absD >= warningLat
+        %   충분한 lateral separation → TTC risk 0%
+        if absDAtConflict <= hardLat
+
+            lateralRiskScale = 1.0;
+
+        elseif absDAtConflict >= warningLat
+
+            lateralRiskScale = 0.0;
+
+        else
+
+            lateralRiskScale = ...
+                (warningLat - absDAtConflict) ...
+                / max(warningLat - hardLat, eps);
+        end
+
+        rawTTCCost = computeNormalizedTTCCost( ...
+            ttcToLongitudinalContact, ...
+            decision.costTTCCritical, ...
+            decision.costTTCWarning);
+
+        currentTTCCost = ...
+            rawTTCCost ...
+            * lateralRiskScale;
+
+        if currentTTCCost > safety.ttcCost
+
+            safety.ttcCost = currentTTCCost;
+
+            safety.minRelevantTTC = ...
+                ttcToLongitudinalContact;
+
+            safety.ttcConflictTime = ...
+                conflictTime;
+
+            safety.ttcLateralRiskScale = ...
+                lateralRiskScale;
+
+            safety.ttcOpponentIndex = i;
         end
     end
 end
 
-if ~isfinite(minTTC)
-    safety.ttcCost = 0.0;
-elseif minTTC <= decision.costTTCCritical
-    safety.ttcCost = 1.0;
-elseif minTTC >= decision.costTTCWarning
-    safety.ttcCost = 0.0;
-else
-    safety.ttcCost = ...
-        (decision.costTTCWarning - minTTC) ...
-        / (decision.costTTCWarning - decision.costTTCCritical);
+safety.collisionCost = ...
+    clamp01(safety.collisionCost);
+
+safety.clearanceCost = ...
+    clamp01(safety.clearanceCost);
+
+safety.ttcCost = ...
+    clamp01(safety.ttcCost);
+
 end
 
-safety.collisionCost = clamp01(safety.collisionCost);
-safety.clearanceCost = clamp01(safety.clearanceCost);
-safety.ttcCost = clamp01(safety.ttcCost);
+function ttcCost = computeNormalizedTTCCost( ...
+    ttc, criticalTTC, warningTTC)
+% TTC를 0~1 cost로 변환한다.
+%
+% TTC <= criticalTTC : cost 1
+% TTC >= warningTTC  : cost 0
+% 그 사이              : 선형 변화
+
+if warningTTC <= criticalTTC
+    error( ...
+        "costTTCWarning은 costTTCCritical보다 커야 합니다.");
+end
+
+if ttc <= criticalTTC
+
+    ttcCost = 1.0;
+
+elseif ttc >= warningTTC
+
+    ttcCost = 0.0;
+
+else
+
+    ttcCost = ...
+        (warningTTC - ttc) ...
+        / (warningTTC - criticalTTC);
+end
+
+ttcCost = clamp01(ttcCost);
 
 end
 

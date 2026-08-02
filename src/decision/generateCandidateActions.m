@@ -1,4 +1,9 @@
-function [candidates, decisionInfo] = generateCandidateActions(track, ego, opponents, decision)
+function [candidates, decisionInfo] = generateCandidateActions( ...
+    track, ...
+    ego, ...
+    opponents, ...
+    decision, ...
+    vehicle)
 % generateCandidateActions
 % 4개 candidate action 생성
 %
@@ -13,6 +18,7 @@ arguments
     ego struct
     opponents (:,1) struct
     decision struct
+    vehicle struct
 end
 
 %% 1. Lead vehicle 탐색
@@ -25,16 +31,16 @@ sideInfo = determineOvertakeSideTargets(track, ego, leadInfo, decision);
 candidateCells = cell(4, 1);
 
 candidateCells{1} = createMaintainLineTrajectory( ...
-    track, ego, leadInfo, decision);
+    track, ego, leadInfo, decision, vehicle);
 
 candidateCells{2} = createOvertakeInsideTrajectory( ...
-    track, ego, leadInfo, sideInfo, decision);
+    track, ego, leadInfo, sideInfo, decision, vehicle);
 
 candidateCells{3} = createOvertakeOutsideTrajectory( ...
-    track, ego, leadInfo, sideInfo, decision);
+    track, ego, leadInfo, sideInfo, decision, vehicle);
 
 candidateCells{4} = createReturnToLineTrajectory( ...
-    track, ego, leadInfo, decision);
+    track, ego, leadInfo, decision, vehicle);
 
 %% 4. Track boundary check + collision check
 for i = 1:numel(candidateCells)
