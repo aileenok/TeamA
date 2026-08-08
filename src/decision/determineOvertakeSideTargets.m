@@ -1,4 +1,4 @@
-function sideInfo = determineOvertakeSideTargets(track, ego, leadInfo, decision)
+function sideInfo = determineOvertakeSideTargets(track, ego, leadInfo, decision, vehicle)
 % determineOvertakeSideTargets
 % 현재 위치 기준 lookahead 구간의 curvature를 보고
 % inside / outside 방향과 targetD를 결정한다. >> overtake에 쓸 d 계산한다는 이야기
@@ -16,6 +16,7 @@ arguments
     ego struct
     leadInfo struct
     decision struct
+    vehicle struct
 end
 
 %% 1. lookahead 구간에서 대표 curvature 찾기
@@ -53,7 +54,7 @@ rawInsideTargetD = baseD + insideSign * decision.laneChangeD;
 rawOutsideTargetD = baseD + outsideSign * decision.laneChangeD;
 
 %% 3. track width 안으로 targetD 제한
-[leftLimit, rightLimit] = getDTrackLimits(track, ego.s, decision);
+[leftLimit, rightLimit] = getDTrackLimits(track, ego.s, decision, vehicle);
 
 insideTargetD = min(max(rawInsideTargetD, rightLimit), leftLimit);
 outsideTargetD = min(max(rawOutsideTargetD, rightLimit), leftLimit);
@@ -113,27 +114,63 @@ end
 
 end
 
-function [leftLimit, rightLimit] = getDTrackLimits(track, sQuery, decision)
-% 현재 s 위치에서 허용 가능한 d 범위 계산
-%
-% leftLimit  : d의 최대값
-% rightLimit : d의 최소값
+function [leftLimit, rightLimit] = ...
+    getDTrackLimits( ...
+        track, ...
+        sQuery, ...
+        decision, ...
+        vehicle)
 
-sWrapped = mod(sQuery, track.length);
+lookaheadDistance = ...
+    decision.maxCandidateSpeed ...
+    * decision.horizon;
+
+sSamples = linspace( ...
+    sQuery, ...
+    sQuery + lookaheadDistance, ...
+    80);
+
+sSamples = mod( ...
+    sSamples, ...
+    track.length);
 
 sTrack = track.s(:);
 
-widthLeft = track.widthLeft(:);
-widthRight = track.widthRight(:);
-
 sExt = [sTrack; track.length];
-wLeftExt = [widthLeft; widthLeft(1)];
-wRightExt = [widthRight; widthRight(1)];
 
-localLeftWidth = interp1(sExt, wLeftExt, sWrapped, "linear");
-localRightWidth = interp1(sExt, wRightExt, sWrapped, "linear");
+wLeftExt = [ ...
+    track.widthLeft(:); ...
+    track.widthLeft(1)];
 
-leftLimit = localLeftWidth - decision.trackMargin;
-rightLimit = -localRightWidth + decision.trackMargin;
+wRightExt = [ ...
+    track.widthRight(:); ...
+    track.widthRight(1)];
+
+leftWidth = interp1( ...
+    sExt, ...
+    wLeftExt, ...
+    sSamples, ...
+    "linear");
+
+rightWidth = interp1( ...
+    sExt, ...
+    wRightExt, ...
+    sSamples, ...
+    "linear");
+
+bodyMargin = max( ...
+    decision.trackMargin, ...
+    vehicle.width / 2 ...
+    + decision.hardOfftrackBuffer);
+
+leftAllowed = ...
+    leftWidth - bodyMargin;
+
+rightAllowed = ...
+    -rightWidth + bodyMargin;
+
+% 미래 구간 전체에서 가장 좁은 범위를 사용
+leftLimit = min(leftAllowed);
+rightLimit = max(rightAllowed);
 
 end

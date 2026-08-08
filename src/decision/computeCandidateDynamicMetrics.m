@@ -3,13 +3,16 @@ function dynamic = computeCandidateDynamicMetrics(candidate, vehicle, track)
 % Frenet candidate trajectory(s,d,v,time)를 바탕으로
 % Simulink 연결 전 사용할 dynamic feasibility proxy를 계산한다.
 %
-% 기존 방식처럼 global x,y를 두 번 수치미분하지 않고,
-% track curvature와 Frenet offset d(s)를 이용해 path curvature를 계산한다.
+% createCandidateTrajectory에서 실제 candidate x/y geometry를 기준으로
+% 계산한 pathCurvature를 그대로 사용한다.
+% Dynamic feasibility와 Stanley controller가 동일한 path curvature를
+% 사용하도록 여기서는 curvature를 다시 계산하지 않는다.
+%
 % 이 방식은 piecewise-linear global interpolation 경계에서 발생하는
 % 비정상적인 curvature spike를 줄인다.
 %
 % 계산 항목:
-%   - Frenet path curvature
+%   - candidate path curvature
 %   - longitudinal acceleration
 %   - lateral acceleration demand
 %   - longitudinal/lateral utilization
@@ -27,7 +30,12 @@ arguments
 end
 
 %% 1. 입력 정리
-requiredCandidateFields = ["time", "s", "d", "v"];
+requiredCandidateFields = [ ...
+    "time", ...
+    "s", ...
+    "d", ...
+    "v", ...
+    "pathCurvature"];
 
 for fieldName = requiredCandidateFields
     if ~isfield(candidate, fieldName)
@@ -48,17 +56,25 @@ sRaw = double(candidate.s(:));
 d = double(candidate.d(:));
 v = double(candidate.v(:));
 
+pathCurvature = ...
+    double(candidate.pathCurvature(:));
+
 n = numel(t);
 
 if n < 3
     error("Dynamic metric 계산에는 최소 3개 이상의 trajectory point가 필요합니다.");
 end
 
-if numel(sRaw) ~= n || numel(d) ~= n || numel(v) ~= n
-    error("candidate.time, s, d, v 길이가 서로 다릅니다.");
+if numel(sRaw) ~= n || ...
+        numel(d) ~= n || ...
+        numel(v) ~= n || ...
+        numel(pathCurvature) ~= n
+
+    error( ...
+        "candidate.time, s, d, v, pathCurvature 길이가 서로 다릅니다.");
 end
 
-if any(~isfinite([t; sRaw; d; v]))
+if any(~isfinite([t; sRaw; d; v; pathCurvature]))
     error("candidate trajectory에 NaN 또는 Inf가 포함되어 있습니다.");
 end
 
@@ -89,59 +105,14 @@ kappaReference = interpolatePeriodicTrackCurvature( ...
     track, ...
     s);
 
-%% 4. Frenet offset path curvature
-%
-% r(s) = c(s) + d(s)n(s)
-%
-% A = 1 - kappa_ref*d
-% B = d'
-%
-% r'  = A*t + B*n
-% r'' = (A' - kappa_ref*B)t + ...
-%       (A*kappa_ref + B')n
-%
-% kappa_path = det(r',r'') / ||r'||^3
+%% 4. 실제 candidate path curvature
 
-dPrime = gradient(d, s);
-dDoublePrime = gradient(dPrime, s);
-kappaPrime = gradient(kappaReference, s);
+% createCandidateTrajectory에서 실제 candidate x/y geometry를
+% 기준으로 계산한 동일한 curvature를 사용한다.
+% planner feasibility와 Stanley controller가 같은 path geometry를
+% 평가하도록 여기서 다시 계산하지 않는다.
 
-% d(s) profile의 이산 미분 노이즈만 약하게 완화한다.
-% track curvature 자체를 과도하게 평활화하지 않는다.
-if n >= 5
-    dPrime = smoothdata(dPrime, "movmean", 3);
-    dDoublePrime = smoothdata(dDoublePrime, "movmean", 3);
-    kappaPrime = smoothdata(kappaPrime, "movmean", 3);
-end
-
-A = 1.0 - kappaReference .* d;
-B = dPrime;
-
-APrime = ...
-    -kappaPrime .* d ...
-    -kappaReference .* dPrime;
-
-BPrime = dDoublePrime;
-
-numerator = ...
-    A .* (A .* kappaReference + BPrime) ...
-    - B .* (APrime - kappaReference .* B);
-
-denominator = (A.^2 + B.^2).^(3/2);
-
-kappa = zeros(size(s));
-validDenominator = denominator > 1.0e-9;
-
-kappa(validDenominator) = ...
-    numerator(validDenominator) ...
-    ./ denominator(validDenominator);
-
-kappa(~isfinite(kappa)) = 0.0;
-
-% 단일 sample 수치 spike만 약하게 완화한다.
-if n >= 5
-    kappa = smoothdata(kappa, "movmedian", 3);
-end
+kappa = pathCurvature;
 
 %% 5. Longitudinal acceleration
 aX = gradient(v, t);

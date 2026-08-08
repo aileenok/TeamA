@@ -32,6 +32,93 @@ selectionInfo.validCandidateCount = sum(costTable.valid);
 
 validIdx = find(costTable.valid);
 
+%% 0807 수정
+actionNames = string(costTable.actionName);
+
+%% RETURN 완료 시 tie-break용 current action 정리
+effectiveCurrentAction = currentAction;
+
+if currentAction == "RETURN_TO_LINE"
+
+    returnCandidateIdx = find( ...
+        actionNames == "RETURN_TO_LINE", ...
+        1);
+
+    if ~isempty(returnCandidateIdx) && ...
+            isfield(candidates(returnCandidateIdx), ...
+            "alreadyNearReferenceLine")
+
+        returnFinished = ...
+            candidates(returnCandidateIdx).alreadyNearReferenceLine;
+
+        if returnFinished
+            effectiveCurrentAction = "MAINTAIN_LINE";
+        end
+    end
+end
+
+%% RETURN_TO_LINE maneuver persistence
+
+if currentAction == "RETURN_TO_LINE"
+
+    returnIdx = find( ...
+        actionNames == "RETURN_TO_LINE" ...
+        & costTable.valid, ...
+        1);
+
+    if ~isempty(returnIdx)
+
+        if isfield(candidates(returnIdx), ...
+                "alreadyNearReferenceLine")
+
+            returnFinished = ...
+                candidates(returnIdx).alreadyNearReferenceLine;
+        else
+            returnFinished = false;
+        end
+
+        if ~returnFinished
+
+            bestIndex = returnIdx;
+            bestCandidate = candidates(bestIndex);
+
+            selectionInfo.reason = ...
+                "continued RETURN_TO_LINE maneuver";
+
+            return;
+        end
+    end
+end
+
+%% OVERTAKE maneuver persistence
+%
+% 추월 maneuver가 이미 진행 중이고 동일한 추월 candidate가
+% hard constraint를 만족해 valid하다면 cost 차이만으로
+% 중간에 RETURN_TO_LINE으로 전환하지 않는다.
+%
+% 해당 overtake candidate가 invalid가 되면 persistence를 해제하고
+% 아래의 일반 candidate selection으로 넘어간다.
+
+if currentAction == "OVERTAKE_INSIDE" || ...
+        currentAction == "OVERTAKE_OUTSIDE"
+
+    overtakeIdx = find( ...
+        actionNames == currentAction & ...
+        costTable.valid, ...
+        1);
+
+    if ~isempty(overtakeIdx)
+
+        bestIndex = overtakeIdx;
+        bestCandidate = candidates(bestIndex);
+
+        selectionInfo.reason = ...
+            "continued active overtake maneuver";
+
+        return;
+    end
+end
+
 %% 모든 후보 invalid
 if isempty(validIdx)
     bestCandidate = struct();
@@ -83,10 +170,10 @@ if numel(safetyTieIdx) == 1
 end
 
 %% 3차: current action 유지
-actionNames = string(costTable.actionName);
+% (0807 수정) actionNames = string(costTable.actionName);
 
 currentIdx = safetyTieIdx( ...
-    actionNames(safetyTieIdx) == currentAction);
+    actionNames(safetyTieIdx) == effectiveCurrentAction);
 
 if ~isempty(currentIdx)
     bestIndex = currentIdx(1);
